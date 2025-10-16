@@ -1,3 +1,6 @@
 __pycache__
 ignore/*
 *.xlsx
+.devcontainer/codex
+.devcontainer/local.env
+test-data
