@@ -137,7 +137,7 @@ def generate_dsl(
         # 4) Inject immediates row-by-row
         if immed:
             for offset, _ in enumerate(df.itertuples(index=False)):
-                row_num = start_row + offset
+                row_num = offset + 2  # DSL rows are 1-based with data starting at 2
                 if "Form Name" in immed:
                     emit(f'SetFormName({row_num}, "{immed["Form Name"]}")', dsl)
                 for canon, val in immed.items():

@@ -16,12 +16,24 @@
     }
   },
 
+  "initializeCommand": "bash -lc 'mkdir -p .devcontainer/codex; touch .devcontainer/codex/config.toml .devcontainer/local.env || true'",
+
   "updateContentCommand": "pip install -U pip && pip install -r requirements.txt",
 
   "postCreateCommand": "python -V && pip -V",
 
   "mounts": [
+    "source=${localWorkspaceFolder}/.devcontainer/codex,target=/home/vscode/.codex,type=bind,consistency=cached"
   ],
+
+  "runArgs": [
+    "--env-file", "${localWorkspaceFolder}/.devcontainer/local.env"
+  ],
+
+  "forwardPorts": [1455],
+  "portsAttributes": {
+    "1455": { "onAutoForward": "openBrowser", "protocol": "http", "localPort": 1455 }
+  },
 
   "containerEnv": {
     "PYTHONUNBUFFERED": "1"
@@ -40,7 +52,8 @@
         "python.formatting.provider": "black",
         "editor.formatOnSave": true,
         "terminal.integrated.defaultProfile.linux": "bash",
-        "chat.tools.terminal.autoApprove": true
+        "chat.tools.terminal.autoApprove": true,
+        "remote.extensionKind": { "openai.chatgpt": "workspace" }
       },
       "extensions": [
         "ms-python.python",
@@ -48,7 +61,7 @@
         "ms-toolsai.jupyter",
         "charliermarsh.ruff",
         "streetsidesoftware.code-spell-checker",
-        "openai.openai"   // OpenAI VS Code extension (for “Codex”-style local use)
+        "openai.chatgpt"
       ]
     }
   }
