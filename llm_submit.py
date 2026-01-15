@@ -30,7 +30,7 @@ import httpx
 import tiktoken
 from openai import OpenAI, BadRequestError
 
-MAX_ROWS_PER_CHUNK = 60
+MAX_ROWS_PER_CHUNK = 30
 
 MODEL_CONTEXT = {
     "gpt-4.1":        1_000_000,
@@ -152,12 +152,18 @@ def count_tokens_for_model(model: str, *texts) -> int:
     return total
 
 def desired_response_tokens(cfg: Dict[str, Any], input_tokens: int) -> int:
-    override = cfg.get("max_tokens")
-    if override is not None:
-        return max(1, int(override))
-    base = max(1, 2 * input_tokens)
     model = cfg.get("model", "")
     limit = MODEL_COMPLETION_LIMIT.get(model)
+
+    override = cfg.get("max_tokens")
+    if override is not None:
+        requested = max(1, int(override))
+        if limit:
+            return min(requested, int(limit))
+        return requested
+
+    # Use 7x multiplier for inference tasks that expand each row significantly
+    base = max(1, 7 * input_tokens)
     if limit:
         return min(base, int(limit))
     return base
@@ -266,13 +272,14 @@ def estimate_need_for_chunks(cfg: Dict[str, Any],
                              chunk_data: List[Any],
                              try_chunks: int,
                              ctx_limit: int,
-                             byte_limit: int) -> tuple[int, list[int], list[int]]:
+                             byte_limit: int) -> tuple[int, int, list[int], list[int]]:
     model = cfg.get("model","")
     base_in = sum(count_tokens_for_model(model, m["content"]) for m in base_messages)
     base_bytes = sum(len(m["content"].encode("utf-8")) for m in base_messages)
     pcm = cfg.get("per_chunk_message") or {}
     hdr = pcm.get("header",""); ftr = pcm.get("footer","")
     worst = 0
+    max_out = 0
     per_chunk_tokens: list[int] = []
     per_chunk_bytes: list[int] = []
     for bucket in split_into_chunks(chunk_data, try_chunks):
@@ -285,9 +292,10 @@ def estimate_need_for_chunks(cfg: Dict[str, Any],
         out_tokens = desired_response_tokens(cfg, in_tokens)
         need = in_tokens + out_tokens
         worst = max(worst, need)
+        max_out = max(max_out, out_tokens)
         per_chunk_tokens.append(in_tokens)
         per_chunk_bytes.append(base_bytes + len(payload.encode('utf-8')))
-    return worst, per_chunk_tokens, per_chunk_bytes
+    return worst, max_out, per_chunk_tokens, per_chunk_bytes
 
 
 def choose_auto_chunks(cfg: Dict[str, Any],
@@ -295,17 +303,25 @@ def choose_auto_chunks(cfg: Dict[str, Any],
                        chunk_data: List[Any],
                        ctx_limit: int,
                        byte_limit: int) -> tuple[int, list[int], list[int]]:
-    MIN_C = 1
+    # Calculate minimum chunks needed based on MAX_ROWS_PER_CHUNK
+    total_rows = len(chunk_data)
+    min_chunks_for_rows = math.ceil(total_rows / MAX_ROWS_PER_CHUNK)
+
+    MIN_C = max(1, min_chunks_for_rows)
     MAX_C = 64
+    model = cfg.get("model", "")
+    completion_limit = MODEL_COMPLETION_LIMIT.get(model, float('inf'))
     latest_tokens: list[int] = []
     latest_bytes: list[int] = []
     for c in range(MIN_C, MAX_C + 1):
-        worst, token_breakdown, byte_breakdown = estimate_need_for_chunks(
+        worst, max_out, token_breakdown, byte_breakdown = estimate_need_for_chunks(
             cfg, base_messages, chunk_data, c, ctx_limit, byte_limit
         )
         latest_tokens = token_breakdown
         latest_bytes = byte_breakdown
-        if worst <= ctx_limit and all(b <= byte_limit for b in byte_breakdown):
+        if (worst <= ctx_limit and
+            all(b <= byte_limit for b in byte_breakdown) and
+            max_out <= completion_limit):
             return c, token_breakdown, byte_breakdown
     return MAX_C + 1, latest_tokens, latest_bytes
 
@@ -617,10 +633,29 @@ def main():
         ensure_chunk_size(chunk_result, expected, "single chunk submission")
         outputs.append(chunk_result)
     else:
+        # Set up checkpoint file for incremental saving
+        out_path = format_output_path(cfg, derived)
+        checkpoint_path = Path(out_path).with_suffix('.checkpoint.json')
+
+        # Load existing checkpoint if available
+        if checkpoint_path.exists():
+            logging.info(f"Found checkpoint file: {checkpoint_path}")
+            checkpoint_data = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+            outputs = checkpoint_data.get("chunks", [])
+            start_chunk = len(outputs) + 1
+            logging.info(f"Resuming from chunk {start_chunk}/{len(chunk_batches)}")
+        else:
+            start_chunk = 1
+
         pcm = cfg.get("per_chunk_message") or {}
         hdr = pcm.get("header",""); ftr = pcm.get("footer","")
         role = pcm.get("role","user")
+
         for idx, bucket in enumerate(chunk_batches, start=1):
+            # Skip already-processed chunks
+            if idx < start_chunk:
+                continue
+
             messages = list(base_messages)
             if isinstance(bucket, list) and bucket and isinstance(bucket[0], (dict, list)):
                 body = json.dumps(bucket)
@@ -641,6 +676,11 @@ def main():
             expected = chunk_lengths[idx-1] if idx-1 < len(chunk_lengths) else None
             ensure_chunk_size(chunk_result, expected, description)
             outputs.append(chunk_result)
+
+            # Save checkpoint after each successful chunk
+            checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+            checkpoint_path.write_text(json.dumps({"chunks": outputs}, indent=2), encoding="utf-8")
+            logging.info(f"Checkpoint saved: {len(outputs)}/{len(chunk_batches)} chunks complete")
 
     if source_data and parse_json:
         expected_total: int | None = None
@@ -663,6 +703,12 @@ def main():
     combined = combine_results(outputs, aggregate_mode, pretty=not cfg.get("raw", False))
     Path(out_path).write_text(combined, encoding="utf-8")
     print(f"Wrote combined output to {out_path}")
+
+    # Clean up checkpoint file on successful completion
+    checkpoint_path = Path(out_path).with_suffix('.checkpoint.json')
+    if checkpoint_path.exists():
+        checkpoint_path.unlink()
+        logging.info(f"Checkpoint file removed: {checkpoint_path}")
 
 if __name__ == "__main__":
     main()
